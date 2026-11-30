@@ -1,0 +1,13 @@
+metadata:
+  name: "EC2 instance type must be on the approved list (cost control)"
+  id: "CKV2_AWS_9001"
+  category: "GENERAL_SECURITY"
+definition:
+  cond_type: "attribute"
+  resource_types:
+    - "aws_instance"
+  attribute: "instance_type"
+  operator: "within"
+  value:
+    - "t3.micro"
+    - "t3.small"
