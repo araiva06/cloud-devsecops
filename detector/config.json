@@ -1,0 +1,6 @@
+{
+  "pipeline_role_names": ["cloudlab-gha-deploy"],
+  "pipeline_session_prefix": "gha-",
+  "ignore_event_names": ["CreateSession", "PutCredentials"],
+  "ignore_before": ""
+}
