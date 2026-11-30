@@ -1,0 +1,11 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!example.tfvars
+*backend.hcl
+logs/
+alerts.csv
+drift.txt
+__pycache__/
+.venv/
