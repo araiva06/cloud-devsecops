@@ -1,0 +1,5 @@
+suffix          = "cdso1a2b3c"
+github_owner    = "araiva06"
+github_repo     = "cloud-devsecops"
+github_owner_id = "12345678"
+github_repo_id  = "987654321"

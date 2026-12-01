@@ -1,11 +1,11 @@
 variable "region" {
-  description = "AWS region (Learner Lab allows us-east-1)"
+  description = "AWS region for every project resource"
   type        = string
   default     = "us-east-1"
 }
 
 variable "suffix" {
-  description = "Unique lowercase suffix for globally unique names, e.g. a1sam"
+  description = "Unique lowercase suffix for globally unique names; same value as in bootstrap"
   type        = string
 
   validation {
@@ -17,4 +17,10 @@ variable "suffix" {
 variable "alert_email" {
   description = "Email address that receives security alerts"
   type        = string
+}
+
+variable "instance_profile_name" {
+  description = "Instance profile created by the bootstrap stack"
+  type        = string
+  default     = "cloudlab-web"
 }

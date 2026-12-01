@@ -16,11 +16,15 @@ jobs:
       - uses: actions/checkout@v5
       - uses: hashicorp/setup-terraform@v4
       - name: Format check
-        run: terraform -chdir=infra fmt -check -recursive
-      - name: Init without backend
-        run: terraform -chdir=infra init -backend=false
-      - name: Validate
-        run: terraform -chdir=infra validate
+        run: terraform fmt -check -recursive
+      - name: Validate infra
+        run: |
+          terraform -chdir=infra init -backend=false
+          terraform -chdir=infra validate
+      - name: Validate bootstrap
+        run: |
+          terraform -chdir=bootstrap init -backend=false
+          terraform -chdir=bootstrap validate
 
   checkov:
     runs-on: ubuntu-latest
@@ -29,7 +33,7 @@ jobs:
       - name: Checkov scan
         uses: bridgecrewio/checkov-action@v12
         with:
-          directory: infra
+          directory: .
           framework: terraform
           external_checks_dirs: policies
           soft_fail: false
