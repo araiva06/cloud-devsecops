@@ -21,3 +21,7 @@ output "instance_profile_name" {
 output "oidc_subject_prefix" {
   value = local.sub_prefix
 }
+
+output "hermes_secret_parameter" {
+  value = var.hermes_secret_parameter
+}

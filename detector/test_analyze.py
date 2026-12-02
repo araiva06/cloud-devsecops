@@ -45,5 +45,36 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(rules, {"R2_PIPELINE_SESSION_UNKNOWN"})
 
 
+def _instance_role_event(source, name):
+    """A write made by the Hermes instance role (session name = instance ID)."""
+    return {
+        "eventVersion": "1.09", "eventType": "AwsApiCall", "readOnly": False,
+        "eventSource": f"{source}.amazonaws.com", "eventName": name,
+        "eventTime": "2026-12-04T03:00:00Z", "eventID": f"inst-{name}",
+        "sourceIPAddress": "203.0.113.10",
+        "userIdentity": {
+            "type": "AssumedRole",
+            "arn": "arn:aws:sts::111122223333:assumed-role/cloudlab-web/i-0abc123def4567890",
+            "sessionContext": {"sessionIssuer": {"type": "Role", "userName": "cloudlab-web"}},
+        },
+    }
+
+
+class InstanceRoleTests(unittest.TestCase):
+    def test_ssm_agent_heartbeat_is_not_an_alert(self):
+        for source, name in [("ssm", "UpdateInstanceInformation"),
+                             ("ec2messages", "AcknowledgeMessage"),
+                             ("ssmmessages", "CreateControlChannel")]:
+            with self.subTest(event=name):
+                self.assertEqual(analyze.evaluate(_instance_role_event(source, name), CONFIG, COMMITS), [])
+
+    def test_instance_role_changing_infra_is_r1_high(self):
+        # e.g. a prompt-injected agent tries to use the instance credentials
+        for source, name in [("ssm", "PutParameter"), ("ec2", "AuthorizeSecurityGroupIngress")]:
+            with self.subTest(event=name):
+                hits = analyze.evaluate(_instance_role_event(source, name), CONFIG, COMMITS)
+                self.assertIn(("R1_CHANGE_OUTSIDE_PIPELINE", "high"), hits)
+
+
 if __name__ == "__main__":
     unittest.main()
