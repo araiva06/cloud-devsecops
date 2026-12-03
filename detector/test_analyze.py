@@ -76,5 +76,36 @@ class InstanceRoleTests(unittest.TestCase):
                 self.assertIn(("R1_CHANGE_OUTSIDE_PIPELINE", "high"), hits)
 
 
+def _ssm_session_event(name, identity):
+    """One of the events CloudTrail records when someone opens an SSM session."""
+    return {
+        "eventVersion": "1.09", "eventType": "AwsApiCall", "readOnly": False,
+        "eventSource": "ssm.amazonaws.com", "eventName": name,
+        "eventTime": "2026-12-03T12:58:16Z", "eventID": f"ssm-{name}-{identity.get('type')}",
+        "sourceIPAddress": "203.0.113.20", "userIdentity": identity,
+    }
+
+
+class SsmSessionTests(unittest.TestCase):
+    """Each Session Manager session logs StartSession plus three data-channel events.
+    Only StartSession names the person, so the channel events are noise."""
+
+    def test_start_session_by_a_person_is_r1_high(self):
+        rec = _ssm_session_event("StartSession", {"type": "IAMUser", "userName": "pann"})
+        self.assertIn(("R1_CHANGE_OUTSIDE_PIPELINE", "high"), analyze.evaluate(rec, CONFIG, COMMITS))
+
+    def test_data_channel_events_are_not_alerts(self):
+        instance = {
+            "type": "AssumedRole",
+            "arn": "arn:aws:sts::111122223333:assumed-role/cloudlab-web/i-0abc123def4567890",
+            "sessionContext": {"sessionIssuer": {"type": "Role", "userName": "cloudlab-web"}},
+        }
+        for name, identity in [("CreateDataChannel", instance),
+                               ("OpenDataChannel", {"type": "AssumedRole"}),
+                               ("OpenDataChannel", {"type": "IAMUser"})]:
+            with self.subTest(event=name, principal=identity.get("type")):
+                self.assertEqual(analyze.evaluate(_ssm_session_event(name, identity), CONFIG, COMMITS), [])
+
+
 if __name__ == "__main__":
     unittest.main()
