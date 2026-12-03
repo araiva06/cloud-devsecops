@@ -9,3 +9,6 @@ alerts.csv
 drift.txt
 __pycache__/
 .venv/
+# Hermes secrets file used once with aws ssm put-parameter - never commit it
+hermes.env
+*.env

@@ -87,6 +87,14 @@ def is_aws_internal(rec):
     return name.startswith("AWSServiceRoleFor") or "/aws-service-role/" in ident.get("arn", "")
 
 
+def is_allowed_for_role(rec, cfg):
+    """Routine writes a specific role is expected to make, e.g. the SSM agent on the
+    Hermes instance reporting in every few minutes. Only R1 honours this list."""
+    allowed = cfg.get("allowed_role_events", {}).get(role_name(rec) or "", [])
+    source = rec.get("eventSource", "").split(".")[0]
+    return f"{source}:{rec.get('eventName', '')}" in allowed or f"{source}:*" in allowed
+
+
 def is_write(rec):
     if rec.get("eventType") not in ("AwsApiCall", "AwsConsoleAction"):
         return False
@@ -195,7 +203,8 @@ def evaluate(rec, cfg, main_commits):
         hits.append(("R5_S3_EXPOSURE", "high"))
 
     # R1 / R2: change channel
-    if is_write(rec) and not is_aws_internal(rec) and name not in cfg["ignore_event_names"]:
+    if (is_write(rec) and not is_aws_internal(rec) and name not in cfg["ignore_event_names"]
+            and not is_allowed_for_role(rec, cfg)):
         if is_pipeline:
             sess = session_name(rec)
             prefix = cfg["pipeline_session_prefix"]
@@ -215,13 +224,24 @@ FIELDS = ["time", "rule", "severity", "event", "principal", "source_ip",
           "user_agent", "error", "event_id"]
 
 
-def send_summary(topic_arn, counts, out_path):
+SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+MAX_ROWS_IN_EMAIL = 40
+
+
+def send_summary(topic_arn, counts, rows):
+    """Email the counts plus the most severe alerts. The details (who, from which IP) go
+    only to the private alert email, never to the public CI log."""
     import boto3  # imported here so local runs do not need AWS credentials
     lines = [f"{rule}: {n}" for rule, n in counts.most_common()]
+    worst = sorted(rows, key=lambda r: (SEVERITY_ORDER.get(r["severity"], 9), r["time"]))
+    lines += ["", f"Most severe alerts (up to {MAX_ROWS_IN_EMAIL}):"]
+    for r in worst[:MAX_ROWS_IN_EMAIL]:
+        lines.append(f"{r['time']}  {r['severity']:<8} {r['rule']:<28} {r['event']:<40} "
+                     f"{r['principal']}  ip={r['source_ip']}  {r['error']}".rstrip())
     boto3.client("sns").publish(
         TopicArn=topic_arn,
         Subject=f"cloudlab detector: {sum(counts.values())} alert(s)",
-        Message="\n".join(lines) + f"\n\nDetails: {out_path}",
+        Message="\n".join(lines),
     )
 
 
@@ -243,7 +263,7 @@ def main():
     cfg.setdefault("ignore_before", "")
     main_commits = load_main_commits(args.main_commits)
 
-    total, counts, by_severity = 0, Counter(), Counter()
+    total, counts, by_severity, rows = 0, Counter(), Counter(), []
     with open(args.out, "w", newline="", encoding="utf-8") as out:
         writer = csv.DictWriter(out, fieldnames=FIELDS)
         writer.writeheader()
@@ -254,7 +274,7 @@ def main():
             for rule, severity in evaluate(rec, cfg, main_commits):
                 counts[rule] += 1
                 by_severity[severity] += 1
-                writer.writerow({
+                row = {
                     "time": rec.get("eventTime", ""),
                     "rule": rule,
                     "severity": severity,
@@ -264,7 +284,9 @@ def main():
                     "user_agent": rec.get("userAgent", "")[:120],
                     "error": rec.get("errorCode", ""),
                     "event_id": rec.get("eventID", ""),
-                })
+                }
+                writer.writerow(row)
+                rows.append(row)
 
     print(f"records read: {total}")
     print(f"alerts: {sum(counts.values())}  ->  {args.out}")
@@ -273,7 +295,7 @@ def main():
     if by_severity:
         print("by severity: " + ", ".join(f"{k}={v}" for k, v in by_severity.most_common()))
     if args.sns_topic_arn and counts:
-        send_summary(args.sns_topic_arn, counts, args.out)
+        send_summary(args.sns_topic_arn, counts, rows)
         print("summary sent to SNS")
 
 

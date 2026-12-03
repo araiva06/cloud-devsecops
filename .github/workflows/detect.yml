@@ -1,0 +1,108 @@
+name: detect
+
+# Daily detective control, run with the read-only role:
+#   1. CloudTrail must still be logging (a stopped trail produces no new logs to analyse)
+#   2. detector rules R1-R5 over the last two days of CloudTrail logs
+#   3. drift check: real infrastructure vs the code on main
+# Details go to the alert email only; this public log shows counts and resource names.
+
+on:
+  schedule:
+    - cron: "17 23 * * *" # 06:17 Asia/Bangkok
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  AWS_REGION: us-east-1
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  TF_VAR_suffix: ${{ vars.SUFFIX }}
+  TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+
+      - name: AWS credentials (read-only role via OIDC)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.READONLY_ROLE_ARN }}
+          role-session-name: gha-detect-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve names
+        run: |
+          ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+          echo "::add-mask::$ACCOUNT"
+          {
+            echo "ACCOUNT=$ACCOUNT"
+            echo "TOPIC_ARN=arn:aws:sns:${AWS_REGION}:${ACCOUNT}:cloudlab-alerts"
+            echo "TRAIL_BUCKET=cloudlab-trail-${TF_VAR_suffix}"
+          } >> "$GITHUB_ENV"
+
+      - name: 1. CloudTrail must be logging
+        run: |
+          LOGGING=$(aws cloudtrail get-trail-status --name cloudlab-trail --query IsLogging --output text)
+          echo "IsLogging=$LOGGING"
+          if [ "$LOGGING" != "True" ]; then
+            MSG=$(printf 'R4 CRITICAL: get-trail-status returned IsLogging=%s at %s.\nNew API calls are not being recorded.\nFix: aws cloudtrail start-logging --name cloudlab-trail\n' "$LOGGING" "$(date -u +%FT%TZ)")
+            aws sns publish --topic-arn "$TOPIC_ARN" --subject "cloudlab CRITICAL: CloudTrail is not logging" --message "$MSG" > /dev/null
+            echo "::warning::CloudTrail is not logging - alert sent"
+          fi
+
+      - name: 2. Detector over the last two days of CloudTrail logs
+        run: |
+          mkdir -p logs
+          for D in "$(date -u +%Y/%m/%d)" "$(date -u -d yesterday +%Y/%m/%d)"; do
+            aws s3 cp "s3://$TRAIL_BUCKET/AWSLogs/$ACCOUNT/CloudTrail/" logs/ --recursive --quiet \
+              --exclude "*" --include "*/$D/*"
+          done
+          echo "log files: $(find logs -name '*.json.gz' | wc -l)"
+          pip install --quiet boto3
+          git log --format=%H origin/main > main_commits.txt
+          python3 detector/analyze.py --logs logs --config detector/config.json \
+            --out alerts.csv --main-commits main_commits.txt --sns-topic-arn "$TOPIC_ARN"
+
+      - name: 3. Drift check
+        run: |
+          terraform -chdir=infra init \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=infra/terraform.tfstate" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="use_lockfile=true" > /dev/null
+          set +e
+          terraform -chdir=infra plan -lock=false -detailed-exitcode -out=drift.tfplan -no-color > /dev/null
+          RC=$?
+          set -e
+          if [ "$RC" -eq 0 ]; then
+            echo "no drift"
+          elif [ "$RC" -eq 2 ]; then
+            CHANGES=$(terraform -chdir=infra show -json drift.tfplan \
+              | jq -r '.resource_changes[] | select(.change.actions != ["no-op"]) | "\(.change.actions | join(",")) \(.address)"')
+            echo "drift detected:"
+            echo "$CHANGES"
+            MSG=$(printf 'Real infrastructure differs from the code on main.\nTerraform would change these resources:\n%s\n\nSomeone changed them outside the pipeline. Check the detector email for who.\n' "$CHANGES")
+            aws sns publish --topic-arn "$TOPIC_ARN" --subject "cloudlab: drift detected" --message "$MSG" > /dev/null
+          else
+            exit "$RC"
+          fi

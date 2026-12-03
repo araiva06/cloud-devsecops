@@ -97,7 +97,7 @@ resource "aws_iam_role_policy" "readonly_alerts" {
 # ---------- EC2 role: least privilege, Session Manager instead of SSH ----------
 resource "aws_iam_role" "web" {
   name        = "cloudlab-web"
-  description = "Instance role for the web server"
+  description = "Instance role for the Hermes Agent server"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
@@ -111,6 +111,23 @@ resource "aws_iam_role" "web" {
 resource "aws_iam_role_policy_attachment" "web_ssm" {
   role       = aws_iam_role.web.name
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+# The instance reads only its own secrets. The parameter is created by hand with the AWS CLI
+# (not by Terraform) so the LLM API key never lands in a Terraform state file.
+# SecureString uses the AWS managed key alias/aws/ssm, so no KMS statement is needed.
+resource "aws_iam_role_policy" "web_read_hermes_secrets" {
+  name = "read-hermes-secrets-only"
+  role = aws_iam_role.web.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid      = "ReadHermesSecretParameter"
+      Effect   = "Allow"
+      Action   = ["ssm:GetParameter"]
+      Resource = "arn:aws:ssm:${var.region}:${local.account_id}:parameter${var.hermes_secret_parameter}"
+    }]
+  })
 }
 
 resource "aws_iam_instance_profile" "web" {

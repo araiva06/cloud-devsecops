@@ -1,0 +1,110 @@
+name: deploy
+
+# Pull request -> plan with the read-only role (reviewers see what will change).
+# Merge to main -> apply with the deploy role, the only identity allowed to change infra/.
+# This repository is public, so logs show only WHICH resources change, never attribute values.
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ["infra/**", ".github/workflows/deploy.yml"]
+  push:
+    branches: [main]
+    paths: ["infra/**", ".github/workflows/deploy.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: infra-state
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  AWS_REGION: us-east-1
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  TF_VAR_suffix: ${{ vars.SUFFIX }}
+  TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }}
+
+jobs:
+  plan:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+
+      - name: AWS credentials (read-only role via OIDC)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.READONLY_ROLE_ARN }}
+          role-session-name: gha-plan-pr${{ github.event.number }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Init
+        run: >
+          terraform -chdir=infra init
+          -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+          -backend-config="key=infra/terraform.tfstate"
+          -backend-config="region=${AWS_REGION}"
+          -backend-config="use_lockfile=true"
+
+      - name: Plan (read-only role cannot write the state lock, so -lock=false)
+        run: |
+          terraform -chdir=infra plan -lock=false -out=tfplan -no-color > /dev/null
+          echo "Resources that this pull request will change:"
+          terraform -chdir=infra show -json tfplan \
+            | jq -r '.resource_changes[] | select(.change.actions != ["no-op"]) | "  \(.change.actions | join(",")) \(.address)"'
+
+  apply:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+
+      # Session name gha-<commit> lets the detector check (rule R2) that every change came from a commit on main
+      - name: AWS credentials (deploy role via OIDC)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.DEPLOY_ROLE_ARN }}
+          role-session-name: gha-${{ github.sha }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Init
+        run: >
+          terraform -chdir=infra init
+          -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+          -backend-config="key=infra/terraform.tfstate"
+          -backend-config="region=${AWS_REGION}"
+          -backend-config="use_lockfile=true"
+
+      - name: Plan
+        run: |
+          terraform -chdir=infra plan -out=tfplan -no-color > /dev/null
+          echo "Resources that this deploy will change:"
+          terraform -chdir=infra show -json tfplan \
+            | jq -r '.resource_changes[] | select(.change.actions != ["no-op"]) | "  \(.change.actions | join(",")) \(.address)"'
+
+      - name: Apply
+        run: terraform -chdir=infra apply -auto-approve -no-color tfplan | sed '/^Outputs:/,$d'
+
+      - name: Next step
+        run: |
+          echo "Instance: $(terraform -chdir=infra output -raw instance_id)"
+          echo "Open the dashboard from your own machine with: terraform -chdir=infra output -raw dashboard_tunnel_command"

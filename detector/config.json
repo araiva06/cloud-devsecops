@@ -1,6 +1,21 @@
 {
-  "pipeline_role_names": ["cloudlab-gha-deploy"],
+  "pipeline_role_names": [
+    "cloudlab-gha-deploy"
+  ],
   "pipeline_session_prefix": "gha-",
-  "ignore_event_names": ["CreateSession", "PutCredentials"],
-  "ignore_before": ""
+  "ignore_event_names": [
+    "CreateSession",
+    "PutCredentials"
+  ],
+  "ignore_before": "",
+  "allowed_role_events": {
+    "cloudlab-web": [
+      "ssm:UpdateInstanceInformation",
+      "ssm:UpdateInstanceAssociationStatus",
+      "ssm:PutInventory",
+      "ssm:PutComplianceItems",
+      "ec2messages:*",
+      "ssmmessages:*"
+    ]
+  }
 }

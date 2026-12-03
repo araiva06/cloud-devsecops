@@ -1,0 +1,102 @@
+#!/bin/bash
+# First-boot setup for the Hermes Agent server (rendered by Terraform, runs once per instance).
+# Output goes to /var/log/cloud-init-output.log. No secret is ever printed here:
+# the API key is read from SSM by /usr/local/bin/hermes-fetch-secrets at service start.
+set -euxo pipefail
+
+# ---------- 2 GB swap: t3.small has 2 GB RAM and browser tools can spike memory ----------
+if [ ! -f /swapfile ]; then
+  dd if=/dev/zero of=/swapfile bs=1M count=2048
+  chmod 600 /swapfile
+  mkswap /swapfile
+  swapon /swapfile
+  echo '/swapfile none swap sw 0 0' >> /etc/fstab
+fi
+
+# ---------- Docker with bounded logs ----------
+dnf install -y docker
+mkdir -p /etc/docker
+cat > /etc/docker/daemon.json <<'JSON'
+{ "log-driver": "json-file", "log-opts": { "max-size": "10m", "max-file": "3" } }
+JSON
+systemctl enable --now docker
+
+# ---------- Data volume (attached by Terraform right after the instance starts) ----------
+DEV="${data_device}"
+for _ in $(seq 1 120); do
+  [ -e "$DEV" ] && break
+  sleep 5
+done
+[ -e "$DEV" ] || { echo "data volume never appeared: $DEV"; exit 1; }
+
+# Format only a brand-new volume. blkid -p exits 2 when it finds no filesystem at all.
+set +e
+blkid -p "$DEV" > /dev/null 2>&1
+RC=$?
+set -e
+if [ "$RC" -eq 2 ]; then
+  mkfs.xfs "$DEV"
+fi
+
+mkdir -p /srv/hermes-data
+UUID=$(blkid -s UUID -o value "$DEV")
+grep -q "$UUID" /etc/fstab || echo "UUID=$UUID /srv/hermes-data xfs defaults,nofail 0 2" >> /etc/fstab
+mount -a
+chmod 700 /srv/hermes-data
+
+# ---------- Secret fetcher: SSM SecureString -> tmpfs file readable by root only ----------
+cat > /usr/local/bin/hermes-fetch-secrets <<'SCRIPT'
+#!/bin/bash
+set -euo pipefail
+umask 077
+mkdir -p /run/hermes
+aws ssm get-parameter --region "${region}" --name "${secret_param}" --with-decryption \
+  --query Parameter.Value --output text > /run/hermes/secrets.env.tmp
+# The dashboard refuses to start on a non-loopback bind without an auth provider
+if ! grep -q '^HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=.' /run/hermes/secrets.env.tmp; then
+  echo "secret is missing HERMES_DASHBOARD_BASIC_AUTH_PASSWORD - see docs/RUNBOOK.md" >&2
+  rm -f /run/hermes/secrets.env.tmp
+  exit 1
+fi
+mv /run/hermes/secrets.env.tmp /run/hermes/secrets.env
+SCRIPT
+chmod 700 /usr/local/bin/hermes-fetch-secrets
+
+# ---------- Hermes service ----------
+# Dashboard listens on 0.0.0.0 inside the container (needed for -p) but is published on 127.0.0.1 only.
+cat > /etc/systemd/system/hermes.service <<'UNIT'
+[Unit]
+Description=Hermes Agent (Docker)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+RequiresMountsFor=/srv/hermes-data
+
+[Service]
+TimeoutStartSec=1200
+Restart=always
+RestartSec=30
+ExecStartPre=/usr/local/bin/hermes-fetch-secrets
+ExecStartPre=/usr/bin/docker pull ${image}
+ExecStartPre=-/usr/bin/docker rm -f hermes
+ExecStart=/usr/bin/docker run --name hermes --rm \
+  --env-file /run/hermes/secrets.env \
+  -e HERMES_DASHBOARD=1 \
+  -e HERMES_DASHBOARD_HOST=0.0.0.0 \
+  -e HERMES_DASHBOARD_PORT=9119 \
+  -p 127.0.0.1:9119:9119 \
+  --shm-size=1g \
+  --memory=1536m --memory-swap=3g \
+  --pids-limit=512 \
+  -v /srv/hermes-data:/opt/data \
+  ${image} gateway run
+ExecStop=/usr/bin/docker stop -t 30 hermes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable hermes.service
+# --no-block: the 4.6 GB image pull continues in the background; systemd retries every 30 s on failure
+systemctl start --no-block hermes.service

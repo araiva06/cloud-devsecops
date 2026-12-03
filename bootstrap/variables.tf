@@ -33,3 +33,14 @@ variable "github_repo_id" {
   description = "Numeric GitHub repository ID (immutable OIDC subject)"
   type        = string
 }
+
+variable "hermes_secret_parameter" {
+  description = "SSM SecureString (created by hand with the AWS CLI) that holds the Hermes .env lines"
+  type        = string
+  default     = "/cloudlab/hermes/env"
+
+  validation {
+    condition     = startswith(var.hermes_secret_parameter, "/cloudlab/")
+    error_message = "The parameter name must start with /cloudlab/."
+  }
+}
