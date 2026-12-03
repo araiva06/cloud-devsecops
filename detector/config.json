@@ -5,7 +5,9 @@
   "pipeline_session_prefix": "gha-",
   "ignore_event_names": [
     "CreateSession",
-    "PutCredentials"
+    "PutCredentials",
+    "CreateDataChannel",
+    "OpenDataChannel"
   ],
   "ignore_before": "",
   "allowed_role_events": {
